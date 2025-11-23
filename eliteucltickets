@@ -1,0 +1,673 @@
+Package:
+
+{
+  "name": "elite-match-ticket",
+  "version": "1.0.0",
+  "description": "Elite Match Ticket - Champions League Final 2026",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "seed": "node seed.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "ejs": "^3.1.9",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.0",
+    "mongoose": "^8.5.0",
+    "nodemailer": "^6.9.4"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
+Server:
+
+// server.js
+import express from "express";
+import mongoose from "mongoose";
+import dotenv from "dotenv";
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
+import nodemailer from "nodemailer";
+import path from "path";
+import cors from "cors";
+import { fileURLToPath } from "url";
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// static/public path
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+app.use(express.static(path.join(__dirname, "public")));
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cors());
+
+// ----------------- MongoDB -----------------
+async function connectDB() {
+  try {
+    await mongoose.connect(process.env.MONGO_URI, { dbName: "elitematchticket" });
+    console.log("MongoDB connected ✅");
+  } catch (err) {
+    console.error("MongoDB connection error:", err);
+    process.exit(1);
+  }
+}
+await connectDB();
+
+// ----------------- Schemas & Models -----------------
+const ticketSchema = new mongoose.Schema({
+  tier: { type: String, required: true, unique: true },
+  price: Number,
+  perks: [String],
+  highlight: { type: Boolean, default: false },
+  image: String,
+  description: String,
+  available: { type: Number, default: 9999 }
+});
+const Ticket = mongoose.model("Ticket", ticketSchema);
+
+const orderSchema = new mongoose.Schema({
+  email: String,
+  tier: String,
+  price: Number,
+  quantity: { type: Number, default: 1 },
+  paymentMethod: String,
+  status: { type: String, default: "pending" }, // pending, paid, refunded
+  createdAt: { type: Date, default: Date.now },
+  companionDiscountApplied: { type: Boolean, default: false }
+});
+const Order = mongoose.model("Order", orderSchema);
+
+const adminSchema = new mongoose.Schema({
+  email: String,
+  password: String // hashed
+});
+const Admin = mongoose.model("Admin", adminSchema);
+
+// ----------------- Seed Tickets (runs only if empty) -----------------
+async function seedTicketsIfNeeded() {
+  const count = await Ticket.countDocuments({});
+  if (count > 0) {
+    console.log("Tickets already seeded.");
+    return;
+  }
+  const tickets = [
+    {
+      tier: "Immortal",
+      price: 100000,
+      perks: [
+        "Private jet",
+        "3 nights in 5-star hotel",
+        "Chauffeur",
+        "Private chef",
+        "Meet & Greet with football idols",
+        "Private Champions League museum tour",
+        "Dinner with Champions League winners",
+        "VIP after-party access"
+      ],
+      highlight: true,
+      image: "/images/immortal.jpg",
+      description: "The ultimate Champions League experience. Limited availability.",
+      available: 10
+    },
+    {
+      tier: "Elite",
+      price: 55000,
+      perks: [
+        "First-class flight",
+        "3 nights in 5-star hotel",
+        "Early stadium access",
+        "Private trophy viewing"
+      ],
+      highlight: true,
+      image: "/images/elite.jpg",
+      description: "Premium access and private trophy viewing.",
+      available: 25
+    },
+    {
+      tier: "Hospitality",
+      price: 12000,
+      perks: [
+        "Flight tickets",
+        "Meals & drinks",
+        "Front seats near executives"
+      ],
+      highlight: false,
+      image: "/images/hospitality.jpg",
+      description: "Executive hospitality with premium dining and seats.",
+      available: 200
+    },
+    {
+      tier: "VIP",
+      price: 750,
+      perks: [
+        "Premium seats",
+        "Dedicated entrance",
+        "Fan gift pack"
+      ],
+      highlight: false,
+      image: "/images/vip.jpg",
+      description: "Premium seating with exclusive perks.",
+      available: 500
+    },
+    {
+      tier: "Standing",
+      price: 200,
+      perks: ["Standard stadium access", "Fan zone atmosphere"],
+      highlight: false,
+      image: "/images/standing.jpg",
+      description: "Authentic fan standing experience.",
+      available: 5000
+    }
+  ];
+
+  await Ticket.insertMany(tickets);
+  console.log("Seeded ticket data ✅");
+}
+await seedTicketsIfNeeded();
+
+// ----------------- Ensure Admin Exists -----------------
+async function ensureAdmin() {
+  if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) {
+    console.warn("ADMIN_EMAIL or ADMIN_PASSWORD not set in .env — create admin manually!");
+    return;
+  }
+  const existing = await Admin.findOne({ email: process.env.ADMIN_EMAIL });
+  if (!existing) {
+    const hashed = await bcrypt.hash(process.env.ADMIN_PASSWORD, 12);
+    await Admin.create({ email: process.env.ADMIN_EMAIL, password: hashed });
+    console.log("Admin user created.");
+  } else {
+    console.log("Admin user exists.");
+  }
+}
+await ensureAdmin();
+
+// ----------------- Nodemailer (email confirmations) -----------------
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  }
+});
+
+function sendConfirmationEmail(to, order) {
+  const subject = "Elite Match Ticket — Order Confirmation";
+  const perksList = (order.perks || []).map(p => `<li>${p}</li>`).join("");
+  const companionText = order.companionDiscountApplied ? "<p><strong>Companion discount applied</strong></p>" : "";
+  const html = `
+    <div style="font-family:Arial, Helvetica, sans-serif; color:#003366;">
+      <img src="${process.env.BASE_URL || ""}/images/logo.png" alt="Elite Match Ticket" style="width:140px;">
+      <h2 style="color:gold;">Elite Match Ticket</h2>
+      <p>Where Legends Watch Legends</p>
+      <hr/>
+      <p>Thank you — your order has been received.</p>
+      <p><strong>Order ID:</strong> ${order._id}</p>
+      <p><strong>Ticket:</strong> ${order.tier} — $${order.price}</p>
+      <p><strong>Quantity:</strong> ${order.quantity}</p>
+      ${companionText}
+      <p>Event: UEFA Champions League Final 2026 — Budapest, Hungary</p>
+      <p>If you need assistance, email: ${process.env.EMAIL_USER}</p>
+    </div>
+  `;
+  transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to,
+    subject,
+    html
+  }).catch(err => console.error("Email send error:", err));
+}
+
+// ----------------- Simple Auth Helpers -----------------
+function generateToken(admin) {
+  return jwt.sign({ id: admin._id, email: admin.email }, process.env.JWT_SECRET || "verysecret", { expiresIn: "12h" });
+}
+async function authMiddleware(req, res, next) {
+  const token = req.headers.authorization?.split(" ")[1];
+  if (!token) return res.status(401).json({ error: "Unauthorized" });
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || "verysecret");
+    req.admin = decoded;
+    next();
+  } catch (err) {
+    res.status(401).json({ error: "Invalid token" });
+  }
+}
+
+// ----------------- Public Routes -----------------
+// Serve main index.html by default
+app.get("/", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+app.get("/exclusive", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "exclusive.html"));
+});
+app.get("/checkout", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "checkout.html"));
+});
+app.get("/admin", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "admin.html"));
+});
+
+// API: get tickets
+app.get("/api/tickets", async (req, res) => {
+  const tickets = await Ticket.find({}).sort({ highlight: -1, price: -1 });
+  res.json(tickets);
+});
+
+// API: purchase (placeholder demonstration; integrate real SDKs)
+app.post("/api/purchase", async (req, res) => {
+  try {
+    const { email, tier, quantity = 1, paymentMethod, includeHospitalityForCompanion } = req.body;
+    const ticket = await Ticket.findOne({ tier });
+    if (!ticket) return res.status(400).json({ error: "Ticket not found" });
+
+    // Companion discount logic:
+    let finalPrice = ticket.price * quantity;
+    let companionApplied = false;
+    if ((tier === "Elite" || tier === "Immortal") && includeHospitalityForCompanion) {
+      // find Hospitality price
+      const hosp = await Ticket.findOne({ tier: "Hospitality" });
+      if (hosp) {
+        finalPrice += hosp.price * 0.5; // 50% for one companion
+        companionApplied = true;
+      }
+    }
+
+    // Create order (status pending/paid depending on gateway)
+    const order = await Order.create({
+      email,
+      tier,
+      quantity,
+      price: finalPrice,
+      paymentMethod,
+      status: "paid", // for demo we mark as paid; integrate real payment verification in production
+      companionDiscountApplied: companionApplied
+    });
+
+    // Send confirmation email
+    sendConfirmationEmail(email, order);
+
+    res.json({ success: true, orderId: order._id, message: "Order placed. Confirmation email sent (demo)." });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// ----------------- Admin APIs -----------------
+// login
+app.post("/admin/login", async (req, res) => {
+  const { email, password } = req.body;
+  const admin = await Admin.findOne({ email });
+  if (!admin) return res.status(400).json({ error: "Invalid credentials" });
+  const ok = await bcrypt.compare(password, admin.password);
+  if (!ok) return res.status(400).json({ error: "Invalid credentials" });
+  const token = generateToken(admin);
+  res.json({ token });
+});
+
+// get orders
+app.get("/admin/orders", authMiddleware, async (req, res) => {
+  const orders = await Order.find({}).sort({ createdAt: -1 }).limit(200);
+  res.json(orders);
+});
+
+// update ticket (create/update)
+app.post("/admin/ticket", authMiddleware, async (req, res) => {
+  const { tier, price, perks = [], highlight = false, image = "", description = "", available = 9999 } = req.body;
+  let ticket = await Ticket.findOne({ tier });
+  if (ticket) {
+    ticket.price = price;
+    ticket.perks = perks;
+    ticket.highlight = highlight;
+    ticket.image = image;
+    ticket.description = description;
+    ticket.available = available;
+  } else {
+    ticket = new Ticket({ tier, price, perks, highlight, image, description, available });
+  }
+  await ticket.save();
+  res.json({ success: true, ticket });
+});
+
+// list tickets (admin)
+app.get("/admin/tickets", authMiddleware, async (req, res) => {
+  const tickets = await Ticket.find({}).sort({ highlight: -1, price: -1 });
+  res.json(tickets);
+});
+
+// change payment settings (admin)
+app.post("/admin/payments", authMiddleware, async (req, res) => {
+  // For demo: store in memory or write to a config collection.
+  // In production, update Render env or secure config management.
+  // We'll just echo values here to confirm admin can set them via API.
+  const { paypalClientId, stripeKey, adyenKey, trustWalletAddress } = req.body;
+  // In production, you'd save to DB or instruct admin to update Render secrets.
+  res.json({ success: true, message: "Payment settings received (must be saved to env in production)." });
+});
+
+// ----------------- Fallback 404
+app.use((req, res) => {
+  res.status(404).send("Not found");
+});
+
+// ----------------- Start server
+app.listen(PORT, () => {
+  console.log(`🚀 Elite Match Ticket running on port ${PORT}`);
+});
+
+Public/
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Elite Match Ticket — Champions League Final 2026</title>
+  <meta name="description" content="Buy official-style VIP and general tickets for the Champions League Final 2026 — Elite & Immortal VIP experiences."/>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <img src="/images/logo.png" alt="Elite Match Ticket" class="logo">
+      <nav>
+        <a href="/">Home</a>
+        <a href="/exclusive">Exclusive</a>
+        <a href="/checkout">Checkout</a>
+        <a href="/admin">Admin</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Elite Match Ticket</h1>
+      <p class="slogan">Where Legends Watch Legends</p>
+      <div class="countdown-block">
+        <h2>Countdown to 2026 Champions League Final — Budapest, Hungary</h2>
+        <div id="timer" class="timer">Loading...</div>
+      </div>
+    </section>
+
+    <section id="tickets" class="tickets-grid">
+      <!-- Cards will be rendered client-side after fetching /api/tickets -->
+    </section>
+
+    <section class="gallery">
+      <h2>Stadium & Champions Gallery</h2>
+      <div class="images">
+        <img src="/images/stadium.jpg" alt="Stadium">
+        <img src="/images/trophy.jpg" alt="Trophy">
+        <img src="/images/idol.jpg" alt="Champion">
+        <img src="/images/afterparty.jpg" alt="VIP After-Party">
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="site-footer">
+    <p>© 2026 Elite Match Ticket | All Rights Reserved • Secure checkout with PayPal, Stripe, Apple Pay, Trust Wallet, Adyen</p>
+    <p>Contact: elitematchticket@gmail.com</p>
+  </footer>
+
+  <script src="/js/countdown.js"></script>
+  <script>
+    // Fetch tickets and render
+    async function renderTickets(){
+      const res = await fetch('/api/tickets');
+      const tickets = await res.json();
+      const container = document.getElementById('tickets');
+      container.innerHTML = '';
+      tickets.forEach(t => {
+        const card = document.createElement('div');
+        card.className = 'ticket-card' + (t.highlight ? ' highlight' : '');
+        card.innerHTML = `
+          <img src="${t.image || '/images/standing.jpg'}" alt="${t.tier}">
+          <h3>${t.tier}</h3>
+          <p class="price">$${t.price.toLocaleString()}</p>
+          <p class="desc">${t.description || ''}</p>
+          <ul class="perks">${(t.perks || []).slice(0,3).map(p => `<li>${p}</li>`).join('')}</ul>
+          <div class="actions">
+            <a href="/checkout?tier=${encodeURIComponent(t.tier)}" class="btn">Buy Now</a>
+          </div>
+        `;
+        container.appendChild(card);
+      });
+    }
+    renderTickets();
+  </script>
+</body>
+</html>
+
+Exclusive:
+
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Exclusive Packages — Elite Match Ticket</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <img src="/images/logo.png" alt="logo" class="logo">
+      <nav><a href="/">Home</a><a href="/checkout">Checkout</a><a href="/admin">Admin</a></nav>
+    </div>
+  </header>
+  <main class="container">
+    <h1>Exclusive Packages</h1>
+    <section class="exclusive-grid">
+      <article class="exclusive-card">
+        <img src="/images/immortal.jpg" alt="Immortal">
+        <h2>Immortal — $100,000</h2>
+        <p>Private jet, 3 nights in 5-star hotel, private chef, meet & greet, Champions League museum tour, dinner with winners and VIP after-party.</p>
+      </article>
+      <article class="exclusive-card">
+        <img src="/images/elite.jpg" alt="Elite">
+        <h2>Elite — $55,000</h2>
+        <p>First-class flight, 3 nights in 5-star hotel, early access, private trophy viewing, VIP hospitality.</p>
+      </article>
+    </section>
+
+    <section class="meet-idols">
+      <h2>Meet the Idols</h2>
+      <div class="idols-grid">
+        <div class="idol"><img src="/images/idol.jpg" alt="Idol"><h3>Football Legend</h3><p>VIP meet & greet.</p></div>
+        <div class="idol"><img src="/images/idol.jpg" alt="Idol"><h3>Football Legend</h3><p>VIP meet & greet.</p></div>
+      </div>
+    </section>
+
+  </main>
+  <footer class="site-footer"><p>© 2026 Elite Match Ticket</p></footer>
+</body>
+</html>
+
+Checkout html:
+
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkout</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+  <header class="site-header"><div class="container header-inner"><img src="/images/logo.png" class="logo"><nav><a href="/">Home</a></nav></div></header>
+  <main class="container">
+    <h1>Checkout (Demo)</h1>
+    <form id="checkoutForm">
+      <label>Email <input type="email" name="email" required></label>
+      <label>Ticket Tier
+        <select name="tier" id="tierSelect"></select>
+      </label>
+      <label>Quantity <input type="number" name="quantity" value="1" min="1"></label>
+      <label><input type="checkbox" name="includeHospitalityForCompanion"> Add Hospitality companion (50% discount)</label>
+      <label>Payment Method
+        <select name="paymentMethod">
+          <option>PayPal</option>
+          <option>Stripe</option>
+          <option>Adyen</option>
+          <option>Trust Wallet</option>
+        </select>
+      </label>
+      <button type="submit" class="btn">Pay Now (Demo)</button>
+    </form>
+    <div id="msg"></div>
+  </main>
+  <script>
+    async function loadTiers(){
+      const res = await fetch('/api/tickets');
+      const tickets = await res.json();
+      const sel = document.getElementById('tierSelect');
+      tickets.forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t.tier;
+        opt.text = `${t.tier} — $${t.price}`;
+        sel.appendChild(opt);
+      });
+      // If ?tier= present in URL, preselect
+      const url = new URL(window.location);
+      const q = url.searchParams.get('tier');
+      if(q) sel.value = q;
+    }
+    loadTiers();
+
+    document.getElementById('checkoutForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      data.quantity = Number(data.quantity || 1);
+      data.includeHospitalityForCompanion = !!data.includeHospitalityForCompanion;
+      const res = await fetch('/api/purchase', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) });
+      const json = await res.json();
+      document.getElementById('msg').innerText = json.message || JSON.stringify(json);
+    });
+  </script>
+</body>
+</html>
+
+Admin html
+
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin — Elite Match Ticket</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+  <main class="container admin-panel">
+    <h1>Admin Login</h1>
+    <form id="loginForm">
+      <label>Email <input type="email" name="email" required></label>
+      <label>Password <input type="password" name="password" required></label>
+      <button>Login</button>
+    </form>
+
+    <section id="adminArea" style="display:none;">
+      <h2>Admin Dashboard</h2>
+      <button id="loadTickets">Load Tickets</button>
+      <div id="ticketsList"></div>
+    </section>
+  </main>
+
+<script>
+  const loginForm = document.getElementById('loginForm');
+  const adminArea = document.getElementById('adminArea');
+  const ticketsList = document.getElementById('ticketsList');
+  let token = null;
+
+  loginForm.addEventListener('submit', async (e)=>{
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.target).entries());
+    const res = await fetch('/admin/login', { method: 'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data) });
+    const json = await res.json();
+    if(json.token) {
+      token = json.token;
+      loginForm.style.display = 'none';
+      adminArea.style.display = 'block';
+    } else {
+      alert(json.error || "Login failed");
+    }
+  });
+
+  document.getElementById('loadTickets').addEventListener('click', async ()=>{
+    const res = await fetch('/admin/tickets', { headers: { Authorization: 'Bearer '+token }});
+    const tickets = await res.json();
+    ticketsList.innerHTML = tickets.map(t => `<div class="admin-ticket"><h3>${t.tier} — $${t.price}</h3><p>${t.description||''}</p></div>`).join('');
+  });
+</script>
+</body>
+</html>
+
+Public style css
+
+:root{
+  --blue:#071a3a;
+  --gold:#cfa336;
+  --muted:#f4f7fb;
+}
+*{box-sizing:border-box}
+body{font-family:Inter, Arial, sans-serif; margin:0; background:var(--muted); color:#032a4a;}
+.container{max-width:1100px; margin:0 auto; padding:20px;}
+.site-header{background:var(--blue); color:var(--gold); padding:18px 0;}
+.header-inner{display:flex; align-items:center; justify-content:space-between;}
+.logo{height:48px;}
+.site-header nav a{color:var(--gold); margin-left:18px; text-decoration:none; font-weight:600;}
+.hero{padding:36px 0; text-align:center; color:var(--blue);}
+.slogan{color:#0b3767; margin-top:8px;}
+.countdown-block{margin:18px auto;}
+.timer{font-size:1.6rem; color:var(--gold); font-weight:700;}
+
+.tickets-grid{display:flex; flex-wrap:wrap; gap:18px; justify-content:center; margin-top:24px;}
+.ticket-card{background:#fff; width:260px; border-radius:10px; padding:14px; box-shadow:0 6px 18px rgba(2,22,46,0.06); text-align:center; border:2px solid #e6eef7;}
+.ticket-card img{width:100%; height:140px; object-fit:cover; border-radius:8px;}
+.ticket-card h3{margin:12px 0 6px; color:#032a4a;}
+.ticket-card .price{font-weight:800; color:var(--blue); margin-bottom:8px;}
+.ticket-card.highlight{border:3px solid var(--gold); box-shadow:0 10px 30px rgba(203,165,61,0.15); transform:translateY(0);}
+
+.btn{display:inline-block; padding:10px 18px; background:var(--blue); color:white; text-decoration:none; border-radius:6px; margin-top:10px;}
+.gallery img{width:220px; border-radius:8px; border:3px solid #fff; box-shadow:0 6px 12px rgba(0,0,0,0.12); margin:8px;}
+.site-footer{padding:18px; text-align:center; background:#061730; color:#dfe8f5; margin-top:36px;}
+.admin-panel{max-width:700px; margin:40px auto; background:#fff; padding:20px; border-radius:8px;}
+label{display:block; margin:8px 0;}
+input,select{padding:8px; width:100%; margin-top:6px; border-radius:6px; border:1px solid #e6eef7;}
+
+Public countdown:
+
+// countdown.js - counts down to May 1, 2026 20:00 UTC (adjust if you want actual match date/time)
+(function(){
+  const el = document.getElementById('timer');
+  if(!el) return;
+  const target = new Date("2026-05-01T20:00:00Z").getTime();
+  function tick(){
+    const now = Date.now();
+    const d = Math.max(0, target - now);
+    const days = Math.floor(d / (1000*60*60*24));
+    const hrs = Math.floor((d%(1000*60*60*24))/(1000*60*60));
+    const mins = Math.floor((d%(1000*60*60))/(1000*60));
+    const secs = Math.floor((d%(1000*60))/1000);
+    el.innerText = `${days}d ${hrs}h ${mins}m ${secs}s`;
+  }
+  tick();
+  setInterval(tick, 1000);
+})();
+
+Read me : 
+
+# Elite Match Ticket — Deploy Guide
+
+## Overview
+Node 20 + Express + MongoDB app for Elite Match Ticket (Champions League Final 2026).
+
+## Setup (local test)
+1. Clone or copy folder.
+2. Create `.env` from `.env.example` and fill values.
+3. Install:
